@@ -1,0 +1,7 @@
+[package]
+version = "0.1.1"
+name = { en = "Is Shorin really live?", zh = "shorin开播了了真的假的" }
+summary = { en = "Check Shorin's Bilibili live status and watch for new streams.", zh = "查询林长枫Shorin709的 B 站直播状态，并监控开播提醒。" }
+icon = "radio"
+logo = "art/logo.webp"
+upstream = "https://github.com/yxxbc/miyu-shorin-live"
