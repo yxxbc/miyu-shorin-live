@@ -10,4 +10,4 @@ jobs:
       contents: write
     with:
       package: shorin-live
-      folder: shorin-live
+      folder: "."
