@@ -1,4 +1,6 @@
 #!/usr/bin/env python3
+from __future__ import annotations
+
 # Display name: Is Shorin really live?
 # 显示名称：shorin开播了了真的假的
 # Description: Check whether Shorin is live on Bilibili. Returns the status, room URL, and title.
