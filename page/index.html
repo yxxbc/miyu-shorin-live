@@ -33,6 +33,9 @@
   .video .m { font-size: 12px; color: #8a919c; margin: 0 2px 6px; }
   .badge-new { display: inline-block; background: #fb7299; color: #fff; font-size: 11px; border-radius: 4px; padding: 1px 6px; margin-left: 6px; vertical-align: 2px; }
   .detail h3 { margin: 0 0 6px; font-size: 17px; }
+  .player-wrap { position: relative; width: 100%; aspect-ratio: 16/9; background: #000; border-radius: 10px; overflow: hidden; margin: 10px 0 4px; }
+  .player-wrap iframe { position: absolute; inset: 0; width: 100%; height: 100%; border: 0; }
+  .player-fallback { font-size: 12px; margin: 2px 0 8px; }
   .stats { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin: 8px 0; }
   .desc { white-space: pre-wrap; font-size: 14px; line-height: 1.65; }
   .subs { font-size: 13.5px; line-height: 1.8; max-height: 320px; overflow: auto; }
@@ -202,6 +205,17 @@ async function openVideo(bvid, detailCard) {
   a.href = d.url; a.target = '_blank'; a.rel = 'noopener';
   stats.append(a);
   detailCard.append(stats);
+  const wrap = el('div', 'player-wrap');
+  const frame = document.createElement('iframe');
+  frame.src = 'https://player.bilibili.com/player.html?bvid=' + encodeURIComponent(d.bvid) + '&page=1&danmaku=1&highquality=1';
+  frame.allowFullscreen = true;
+  frame.referrerPolicy = 'no-referrer-when-downgrade';
+  frame.title = d.title;
+  wrap.append(frame);
+  detailCard.append(wrap);
+  const fallback = el('div', 'player-fallback muted', '如果上面播放器加载不出来（可能被浏览器拦截跨站内容），');
+  fallback.append(a.cloneNode(true));
+  detailCard.append(fallback);
   if (d.desc) detailCard.append(el('div', 'desc', d.desc));
   if (result.subtitles && result.subtitles.length) {
     detailCard.append(el('h2', null, '字幕' + (result.subtitle_lang ? `（${result.subtitle_lang}）` : '')));

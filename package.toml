@@ -1,5 +1,5 @@
 [package]
-version = "0.2.0"
+version = "0.2.1"
 protocol = [1, 1]
 name = { en = "Is Shorin really live?", zh = "shorin开播了了真的假的" }
 summary = { en = "Check Shorin's Bilibili live status, recent videos and new-video alerts.", zh = "查询林长枫Shorin709的 B 站直播和最近投稿，并监控开播与新视频提醒。" }
