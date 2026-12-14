@@ -1,0 +1,700 @@
+#!/usr/bin/env python3
+"""Shorin on Bilibili: live status, recent videos and new-video watch.
+
+UID is fixed to Shorin (9202840). The watcher polls the public live-status
+endpoint and the public dynamic feed (video items only), keeps state in
+MIYU_STATE_DIR so restarts do not repeat alerts, and posts notices through
+the core (notice.post) when a stream or a video is new.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import sys
+import threading
+import time
+import unicodedata
+import urllib.error
+import urllib.parse
+import urllib.request
+import uuid
+from collections import Counter
+from dataclasses import dataclass
+from http.client import HTTPException
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from miyu_ext import Extension, MethodError, Reply  # noqa: E402
+
+UID = 9202840
+ROOM_FALLBACK = "https://live.bilibili.com/260445"
+SPACE_URL = "https://space.bilibili.com/9202840"
+LIVE_API = "https://api.live.bilibili.com/room/v1/Room/get_status_info_by_uids"
+NAV_API = "https://api.bilibili.com/x/web-interface/nav"
+DYNAMIC_PATH = "/x/polymer/web-dynamic/v1/feed/space"
+VIEW_API = "https://api.bilibili.com/x/web-interface/view"
+PLAYER_API = "https://api.bilibili.com/x/player/v2"
+DANMAKU_URL = "https://comment.bilibili.com/{cid}.xml"
+FEATURES = (
+    "itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,forwardListHidden,"
+    "decorationCard,commentsNewVersion,onlyfansAssetsV2,ugcDelete,onlyfansQaCard"
+)
+STATES = {0: "未开播", 1: "正在直播", 2: "正在轮播"}
+MIXIN_TAB = [
+    46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49,
+    33, 9, 42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40,
+    61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62,
+    11, 36, 20, 34, 44, 52,
+]
+BV_RE = re.compile(r"BV[0-9A-Za-z]{10}")
+MAX_RESPONSE = 2 * 1024 * 1024
+
+ext = Extension("shorin-live", "0.2.0")
+
+
+class BiliError(Exception):
+    pass
+
+
+def _clean(text):
+    if not isinstance(text, str):
+        return ""
+    return "".join(" " if unicodedata.category(ch).startswith("C") else ch for ch in text).strip()
+
+
+def _state_dir():
+    base = os.environ.get("MIYU_STATE_DIR") or os.path.expanduser("~/.miyu/state/shorin-live")
+    try:
+        os.makedirs(base, exist_ok=True)
+    except OSError:
+        pass
+    return base
+
+
+def _state_path(name):
+    return os.path.join(_state_dir(), name)
+
+
+def _load_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return default
+
+
+def _save_json(path, data):
+    try:
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False)
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
+def sessdata():
+    return (ext.config.get("shorin-live.sessdata") or "").strip()
+
+
+def cookie_header():
+    parts = [f"buvid3={uuid.uuid4()}infoc"]
+    token = sessdata()
+    if token:
+        parts.append(f"SESSDATA={token}")
+    return "; ".join(parts)
+
+
+def http_get_json(url, referer=None, timeout=10):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Accept": "application/json",
+        "Cookie": cookie_header(),
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            body = resp.read(MAX_RESPONSE + 1)
+        if len(body) > MAX_RESPONSE:
+            raise BiliError("B 站响应过大")
+        return json.loads(body.decode("utf-8", "replace"))
+    except (OSError, ValueError, HTTPException) as exc:
+        raise BiliError(f"B 站接口查询失败（{exc}）") from exc
+
+
+def http_get_text(url, referer=None, timeout=10, limit=2 * 1024 * 1024):
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36",
+        "Cookie": cookie_header(),
+    }
+    if referer:
+        headers["Referer"] = referer
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read(limit + 1).decode("utf-8", "replace")
+    except (OSError, HTTPException) as exc:
+        raise BiliError(f"B 站接口查询失败（{exc}）") from exc
+
+
+_mixin_key = None
+_mixin_at = 0.0
+
+
+def wbi_mixin():
+    global _mixin_key, _mixin_at
+    now = time.time()
+    if _mixin_key and now - _mixin_at < 3600:
+        return _mixin_key
+    nav = http_get_json(NAV_API, referer="https://www.bilibili.com/")
+    try:
+        wbi = nav["data"]["wbi_img"]
+        img = wbi["img_url"].rsplit("/", 1)[-1].split(".")[0]
+        sub = wbi["sub_url"].rsplit("/", 1)[-1].split(".")[0]
+    except (KeyError, TypeError, AttributeError) as exc:
+        raise BiliError("B 站未返回 WBI 密钥") from exc
+    joined = img + sub
+    _mixin_key = "".join(joined[i] for i in MIXIN_TAB)[:32]
+    _mixin_at = now
+    return _mixin_key
+
+
+def signed_params(params):
+    merged = dict(params)
+    merged["wts"] = int(time.time())
+    cleaned = {
+        k: "".join(ch for ch in str(v) if ch not in "!'()*")
+        for k, v in sorted(merged.items())
+    }
+    query = urllib.parse.urlencode(cleaned)
+    cleaned["w_rid"] = hashlib.md5((query + wbi_mixin()).encode()).hexdigest()
+    return cleaned
+
+
+@dataclass(frozen=True)
+class LiveStatus:
+    state: int
+    title: str
+    url: str
+    started_at: int | None
+
+    def to_dict(self):
+        return {
+            "state": self.state,
+            "state_text": STATES[self.state],
+            "live": self.state == 1,
+            "title": self.title,
+            "url": self.url,
+            "started_at": self.started_at,
+        }
+
+
+def parse_live(payload):
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+        raise BiliError("B 站响应格式异常")
+    if payload["code"] != 0:
+        raise BiliError(f"B 站接口返回 {payload['code']}")
+    data = payload.get("data")
+    room = data.get(str(UID)) if isinstance(data, dict) else None
+    if not isinstance(room, dict) or room.get("uid") != UID:
+        raise BiliError("B 站未返回 Shorin 的直播间数据")
+    state, room_id = room.get("live_status"), room.get("room_id")
+    if type(state) is not int or state not in STATES:
+        raise BiliError("B 站返回了未知直播状态")
+    if type(room_id) is not int or room_id <= 0:
+        raise BiliError("B 站返回了无效直播间号")
+    started_at = room.get("live_time")
+    if type(started_at) is not int or started_at <= 0:
+        started_at = None
+    return LiveStatus(state, _clean(room.get("title")), f"https://live.bilibili.com/{room_id}", started_at)
+
+
+def query_live():
+    query = urllib.parse.urlencode({"uids[]": UID})
+    payload = http_get_json(f"{LIVE_API}?{query}", referer=ROOM_FALLBACK, timeout=8)
+    return parse_live(payload)
+
+
+def _archive_of(item):
+    try:
+        major = item["modules"]["module_dynamic"]["major"] or {}
+    except (KeyError, TypeError):
+        return {}
+    archive = major.get("archive") or {}
+    return archive if isinstance(archive, dict) else {}
+
+
+def _author_of(item):
+    try:
+        author = item["modules"]["module_author"] or {}
+    except (KeyError, TypeError):
+        return {}
+    return author if isinstance(author, dict) else {}
+
+
+def parse_videos(payload, limit=10):
+    if not isinstance(payload, dict) or type(payload.get("code")) is not int:
+        raise BiliError("B 站响应格式异常")
+    if payload["code"] != 0:
+        raise BiliError(f"B 站接口返回 {payload['code']}")
+    data = payload.get("data") or {}
+    items = data.get("items") or [] if isinstance(data, dict) else []
+    videos = []
+    for item in items:
+        archive = _archive_of(item)
+        bvid = archive.get("bvid")
+        if not isinstance(bvid, str) or not BV_RE.fullmatch(bvid):
+            continue
+        author = _author_of(item)
+        stat = archive.get("stat") or {}
+        pub_ts = author.get("pub_ts")
+        try:
+            pub_ts = int(pub_ts) if pub_ts is not None else None
+        except (TypeError, ValueError):
+            pub_ts = None
+        cover = archive.get("cover") or ""
+        if isinstance(cover, str) and cover.startswith("http://"):
+            cover = "https://" + cover[7:]
+        videos.append({
+            "bvid": bvid,
+            "aid": str(archive.get("aid") or ""),
+            "title": _clean(archive.get("title")),
+            "desc": _clean(archive.get("desc"))[:500],
+            "cover": cover,
+            "duration_text": _clean(archive.get("duration_text")),
+            "play": str(stat.get("play") or ""),
+            "danmaku": str(stat.get("danmaku") or ""),
+            "url": f"https://www.bilibili.com/video/{bvid}",
+            "pub_time": _clean(author.get("pub_time")),
+            "pub_ts": pub_ts,
+            "pub_action": _clean(author.get("pub_action")),
+        })
+        if len(videos) >= limit:
+            break
+    return videos
+
+
+def query_videos(limit=10, retries=3):
+    limit = max(1, min(int(limit or 10), 20))
+    params = signed_params({
+        "host_mid": UID,
+        "platform": "web",
+        "timezone_offset": -480,
+        "features": FEATURES,
+    })
+    url = "https://api.bilibili.com" + DYNAMIC_PATH + "?" + urllib.parse.urlencode(params)
+    last_error = None
+    for attempt in range(retries):
+        try:
+            payload = http_get_json(url, referer=f"{SPACE_URL}/")
+            videos = parse_videos(payload, limit=limit)
+            if videos:
+                return videos
+            last_error = BiliError("动态接口暂时没有返回投稿视频")
+        except BiliError as exc:
+            last_error = exc
+        if attempt < retries - 1:
+            time.sleep(1.5)
+    raise last_error or BiliError("动态接口暂时没有返回投稿视频")
+
+
+def fetch_video_detail(bvid):
+    if not isinstance(bvid, str) or not BV_RE.fullmatch(bvid):
+        raise BiliError("BV 号格式不正确")
+    payload = http_get_json(f"{VIEW_API}?bvid={bvid}", referer=f"https://www.bilibili.com/video/{bvid}")
+    if not isinstance(payload, dict) or payload.get("code") != 0:
+        message = payload.get("message") if isinstance(payload, dict) else "未知错误"
+        raise BiliError(f"B 站接口返回 {payload.get('code') if isinstance(payload, dict) else '?'}：{message}")
+    data = payload.get("data") or {}
+    owner = data.get("owner") or {}
+    if owner.get("mid") != UID:
+        raise BiliError("这个视频不是 Shorin 的投稿")
+    pages = data.get("pages") or []
+    first = pages[0] if pages and isinstance(pages[0], dict) else {}
+    stat = data.get("stat") or {}
+    return {
+        "bvid": bvid,
+        "title": _clean(data.get("title")),
+        "desc": _clean(data.get("desc"))[:2000],
+        "duration": data.get("duration"),
+        "pubdate": data.get("pubdate"),
+        "tname": _clean(data.get("tname") or data.get("tid")),
+        "owner": {"mid": owner.get("mid"), "name": _clean(owner.get("name"))},
+        "stat": {
+            "view": stat.get("view"), "like": stat.get("like"), "coin": stat.get("coin"),
+            "favorite": stat.get("favorite"), "reply": stat.get("reply"),
+            "danmaku": stat.get("danmaku"), "share": stat.get("share"),
+        },
+        "cid": first.get("cid"),
+        "page_count": len(pages),
+        "url": f"https://www.bilibili.com/video/{bvid}",
+    }
+
+
+def fetch_subtitles(bvid, cid, max_lines=120):
+    payload = http_get_json(
+        f"{PLAYER_API}?bvid={bvid}&cid={cid}",
+        referer=f"https://www.bilibili.com/video/{bvid}",
+    )
+    subs = (((payload.get("data") or {}).get("subtitle") or {}).get("subtitles")) or []
+    if not subs:
+        return [], ""
+    chosen = subs[0]
+    url = chosen.get("subtitle_url") or ""
+    if url.startswith("//"):
+        url = "https:" + url
+    if not url:
+        return [], _clean(chosen.get("lan_doc") or chosen.get("lan"))
+    body = http_get_json(url, timeout=10)
+    lines = []
+    for entry in (body.get("body") or [])[:max_lines]:
+        start = entry.get("from") or 0
+        try:
+            start = float(start)
+        except (TypeError, ValueError):
+            start = 0.0
+        lines.append({
+            "time": int(start),
+            "clock": f"{int(start // 60):02d}:{int(start % 60):02d}",
+            "text": _clean(entry.get("content")),
+        })
+    return lines, _clean(chosen.get("lan_doc") or chosen.get("lan"))
+
+
+def fetch_danmaku_summary(cid, bvid):
+    text = http_get_text(DANMAKU_URL.format(cid=cid), referer=f"https://www.bilibili.com/video/{bvid}", limit=4 * 1024 * 1024)
+    contents = re.findall(r"<d [^>]*>([^<]+)</d>", text)
+    counts = Counter(c for c in contents if len(c) > 1)
+    highlights = [c for c in contents if len(c) >= 10][:5]
+    return {
+        "total": len(contents),
+        "top_keywords": [{"text": word, "count": count} for word, count in counts.most_common(10)],
+        "highlights": highlights,
+    }
+
+
+def video_summary(bvid):
+    detail = fetch_video_detail(bvid)
+    result = {"detail": detail, "subtitles": [], "subtitle_lang": "", "danmaku": {"total": 0, "top_keywords": [], "highlights": []}}
+    cid = detail.get("cid")
+    if cid:
+        try:
+            lines, lang = fetch_subtitles(bvid, cid)
+            result["subtitles"] = lines
+            result["subtitle_lang"] = lang
+        except BiliError:
+            pass
+        try:
+            result["danmaku"] = fetch_danmaku_summary(cid, bvid)
+        except BiliError:
+            pass
+    return result
+
+
+class Watcher:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.live_state = _load_json(_state_path("watch-live.json"), {})
+        self.video_state = _load_json(_state_path("watch-videos.json"), {})
+        self._saving = False
+
+    def _save_locked(self):
+        if self._saving:
+            return
+        self._saving = True
+        try:
+            _save_json(_state_path("watch-live.json"), self.live_state)
+            _save_json(_state_path("watch-videos.json"), self.video_state)
+        finally:
+            self._saving = False
+
+    def check_live(self, notify=True):
+        status = query_live()
+        events = []
+        with self.lock:
+            was_live = bool(self.live_state.get("live"))
+            was_started = self.live_state.get("started_at")
+            is_live = status.state == 1
+            new_session = is_live and (
+                not was_live
+                or (was_started is not None and status.started_at is not None and status.started_at != was_started)
+            )
+            self.live_state = {
+                "live": is_live,
+                "state": status.state,
+                "started_at": status.started_at,
+                "title": status.title,
+                "url": status.url,
+                "checked_at": int(time.time()),
+            }
+            self._save_locked()
+            if new_session:
+                events.append(("live", status))
+        if notify:
+            for kind, payload in events:
+                self._notify_live(payload)
+        return status, [payload for _, payload in events]
+
+    def check_videos(self, notify=True, limit=10):
+        videos = query_videos(limit=limit)
+        fresh = []
+        with self.lock:
+            seen = self.video_state.get("seen") or []
+            seen_set = set(seen)
+            baseline_done = bool(self.video_state.get("baseline_done"))
+            if not baseline_done:
+                self.video_state = {
+                    "seen": [v["bvid"] for v in videos],
+                    "latest_bvid": videos[0]["bvid"] if videos else None,
+                    "baseline_done": True,
+                    "checked_at": int(time.time()),
+                }
+                self._save_locked()
+                return videos, []
+            for video in videos:
+                if video["bvid"] not in seen_set:
+                    fresh.append(video)
+            merged = [v["bvid"] for v in videos] + [b for b in seen if b not in {v["bvid"] for v in videos}]
+            self.video_state = {
+                "seen": merged[:50],
+                "latest_bvid": videos[0]["bvid"] if videos else self.video_state.get("latest_bvid"),
+                "baseline_done": True,
+                "checked_at": int(time.time()),
+            }
+            self._save_locked()
+        if notify:
+            for video in fresh:
+                self._notify_video(video)
+        return videos, fresh
+
+    def _notify_live(self, status):
+        try:
+            ext.call("notice.post", {
+                "key": "software/shorin-live/live",
+                "fields": {"title": status.title or "直播", "url": status.url},
+            }, timeout=10)
+        except Exception:
+            pass
+
+    def _notify_video(self, video):
+        try:
+            ext.call("notice.post", {
+                "key": "software/shorin-live/video",
+                "fields": {"title": video.get("title") or video.get("bvid") or "新视频", "url": video.get("url") or ""},
+            }, timeout=10)
+        except Exception:
+            pass
+
+
+watcher = Watcher()
+
+
+def _watch_loop():
+    while True:
+        live_interval = ext.config.get("shorin-live.live_interval")
+        video_interval = ext.config.get("shorin-live.video_interval")
+        try:
+            live_interval = int(live_interval) if live_interval is not None else 60
+        except (TypeError, ValueError):
+            live_interval = 60
+        try:
+            video_interval = int(video_interval) if video_interval is not None else 300
+        except (TypeError, ValueError):
+            video_interval = 300
+        live_interval = max(30, min(live_interval, 3600))
+        video_interval = max(60, min(video_interval, 86400))
+        try:
+            watcher.check_live(notify=True)
+        except Exception:
+            pass
+        try:
+            watcher.check_videos(notify=True)
+        except Exception:
+            pass
+        time.sleep(min(live_interval, video_interval))
+
+
+@ext.ready
+def _start_watcher():
+    threading.Thread(target=_watch_loop, daemon=True, name="shorin-live-watch").start()
+
+
+@ext.tool(
+    "shorin_live_status",
+    "Check whether Lin Changfeng Shorin709 is live on Bilibili. Returns status, title and room URL.",
+    {"type": "object", "properties": {}},
+    access="network", venues=("local", "private", "group"), clicall=True,
+    display_name={"en": "Is Shorin live?", "zh": "Shorin 开播了吗"},
+    result='{"state","state_text","live","title","url","started_at"}',
+)
+def tool_live_status(args, call):
+    try:
+        status, _ = watcher.check_live(notify=False)
+    except BiliError as exc:
+        return Reply(text=f"直播状态无法确认。{exc}", error=True)
+    text = f"林长枫Shorin709 {STATES[status.state]}\n{status.url}"
+    if status.state != 0 and status.title:
+        text += f"\n{status.title}"
+    return Reply(text=text, data=status.to_dict())
+
+
+@ext.tool(
+    "shorin_recent_videos",
+    "List Shorin's most recent Bilibili videos. Only Shorin's videos are listed.",
+    {"type": "object", "properties": {"limit": {"type": "integer", "description": "How many videos to return, 1 to 20. Default 10."}}},
+    access="network", venues=("local", "private", "group"), clicall=True,
+    display_name={"en": "Shorin recent videos", "zh": "Shorin 最近视频"},
+    subject="limit",
+    result='{"videos":[{"bvid","title","url","duration_text","pub_time"}]}',
+)
+def tool_recent_videos(args, call):
+    limit = args.get("limit") if isinstance(args, dict) else None
+    try:
+        videos = query_videos(limit=limit or 10)
+    except BiliError as exc:
+        return Reply(text=f"最近视频暂时拿不到。{exc}", error=True)
+    lines = ["林长枫Shorin709 最近投稿："]
+    for video in videos:
+        lines.append(f"- {video['title']}（{video['pub_time']}，时长 {video['duration_text']}）\n  {video['url']}")
+    return Reply(
+        text="\n".join(lines),
+        data={"videos": videos},
+        detail={"kind": "links", "links": [{"title": v["title"], "url": v["url"], "snippet": f"{v['pub_time']} · 时长 {v['duration_text']}"} for v in videos]},
+    )
+
+
+@ext.tool(
+    "shorin_new_videos",
+    "Check whether Shorin published a new Bilibili video since the last check.",
+    {"type": "object", "properties": {"limit": {"type": "integer", "description": "How many recent videos to scan, 1 to 20. Default 10."}}},
+    access="network", venues=("local", "private", "group"), clicall=True,
+    display_name={"en": "Shorin new videos", "zh": "Shorin 有没有新视频"},
+    result='{"new_videos":[{"bvid","title","url"}],"latest_bvid","first_check"}',
+)
+def tool_new_videos(args, call):
+    limit = args.get("limit") if isinstance(args, dict) else None
+    try:
+        videos, fresh = watcher.check_videos(notify=False, limit=limit or 10)
+    except BiliError as exc:
+        return Reply(text=f"新视频暂时确认不了。{exc}", error=True)
+    if not fresh:
+        latest = videos[0] if videos else None
+        text = "没有发现新视频。"
+        if latest:
+            text += f"最新一期是《{latest['title']}》（{latest['pub_time']}）：{latest['url']}"
+        return Reply(text=text, data={"new_videos": [], "latest_bvid": latest["bvid"] if latest else None, "first_check": False})
+    lines = [f"发现 {len(fresh)} 个新视频："]
+    for video in fresh:
+        lines.append(f"- {video['title']}（{video['pub_time']}）\n  {video['url']}")
+    return Reply(text="\n".join(lines), data={"new_videos": fresh, "latest_bvid": videos[0]["bvid"] if videos else None, "first_check": False})
+
+
+@ext.tool(
+    "shorin_video_summary",
+    "Summarize one of Shorin's Bilibili videos by BV id: details, subtitles and danmaku highlights. Only Shorin's videos.",
+    {"type": "object", "properties": {"bvid": {"type": "string", "description": "Bilibili BV id, for example BV1FSxS6VEmU."}}, "required": ["bvid"]},
+    access="network", venues=("local", "private", "group"), clicall=True,
+    display_name={"en": "Shorin video summary", "zh": "Shorin 视频总结"},
+    subject="bvid",
+)
+def tool_video_summary(args, call):
+    bvid = (args or {}).get("bvid") or ""
+    match = BV_RE.search(bvid)
+    if not match:
+        return Reply(text="无法从输入中提取 BV 号。", error=True)
+    try:
+        result = video_summary(match.group())
+    except BiliError as exc:
+        return Reply(text=f"视频总结失败。{exc}", error=True)
+    detail = result["detail"]
+    stat = detail["stat"]
+    lines = [
+        f"# {detail['title']}",
+        f"BV号：{detail['bvid']}，时长 {detail['duration']} 秒，分区 {detail['tname'] or '未知'}",
+        f"播放 {stat.get('view')}，点赞 {stat.get('like')}，弹幕总数 {result['danmaku'].get('total')}",
+    ]
+    if detail["desc"]:
+        lines.append(f"简介：{detail['desc'][:500]}")
+    if result["subtitles"]:
+        lines.append("字幕节选：")
+        for line in result["subtitles"][:40]:
+            lines.append(f"[{line['clock']}] {line['text']}")
+    else:
+        lines.append("这个视频没有可用的字幕。")
+    if result["danmaku"].get("top_keywords"):
+        lines.append("弹幕高频词：" + "、".join(f"{k['text']}（{k['count']}）" for k in result["danmaku"]["top_keywords"][:10]))
+    return Reply(text="\n".join(lines), data=result)
+
+
+@ext.method("live_status")
+def method_live(params, caller):
+    try:
+        status, _ = watcher.check_live(notify=False)
+        return status.to_dict()
+    except BiliError as exc:
+        raise MethodError("error", str(exc)) from exc
+
+
+@ext.method("recent_videos")
+def method_recent(params, caller):
+    params = params or {}
+    try:
+        videos = query_videos(limit=params.get("limit") or 12)
+        return {"videos": videos}
+    except BiliError as exc:
+        raise MethodError("error", str(exc)) from exc
+
+
+@ext.method("new_videos")
+def method_new(params, caller):
+    params = params or {}
+    try:
+        videos, fresh = watcher.check_videos(notify=False, limit=params.get("limit") or 12)
+        return {"videos": videos, "new_videos": fresh, "latest_bvid": videos[0]["bvid"] if videos else None}
+    except BiliError as exc:
+        raise MethodError("error", str(exc)) from exc
+
+
+@ext.method("video_detail")
+def method_detail(params, caller):
+    bvid = ((params or {}).get("bvid") or "")
+    match = BV_RE.search(bvid)
+    if not match:
+        raise MethodError("bad_bvid", "无法提取 BV 号")
+    try:
+        return video_summary(match.group())
+    except BiliError as exc:
+        raise MethodError("error", str(exc)) from exc
+
+
+@ext.method("overview")
+def method_overview(params, caller):
+    result = {}
+    try:
+        status, _ = watcher.check_live(notify=False)
+        result["live"] = status.to_dict()
+    except BiliError as exc:
+        result["live_error"] = str(exc)
+    try:
+        videos, fresh = watcher.check_videos(notify=False)
+        result["videos"] = videos
+        result["new_videos"] = fresh
+    except BiliError as exc:
+        result["videos_error"] = str(exc)
+    return result
+
+
+def main():
+    if sys.argv[1:] == ["serve"]:
+        ext.run()
+    else:
+        print("usage: miyu-shorin-live serve (started by the Miyu core)", file=sys.stderr)
+        sys.exit(2)
+
+
+if __name__ == "__main__":
+    main()

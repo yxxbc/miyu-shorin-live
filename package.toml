@@ -1,7 +1,54 @@
 [package]
-version = "0.1.1"
+version = "0.2.0"
+protocol = [1, 1]
 name = { en = "Is Shorin really live?", zh = "shorin开播了了真的假的" }
-summary = { en = "Check Shorin's Bilibili live status and watch for new streams.", zh = "查询林长枫Shorin709的 B 站直播状态，并监控开播提醒。" }
+summary = { en = "Check Shorin's Bilibili live status, recent videos and new-video alerts.", zh = "查询林长枫Shorin709的 B 站直播和最近投稿，并监控开播与新视频提醒。" }
 icon = "radio"
 logo = "art/logo.webp"
 upstream = "https://github.com/yxxbc/miyu-shorin-live"
+
+[command]
+name = "shorin-live"
+program = "miyu-shorin-live"
+about = { en = "Check Shorin's Bilibili live status and recent videos", zh = "查询 Shorin 的 B 站直播状态和最近投稿" }
+
+[process]
+args = ["serve"]
+start = "always"
+capabilities = ["tools", "network", "notify", "widgets"]
+
+[settings.sessdata]
+type = "secret"
+applies = "now"
+name = { en = "Bilibili SESSDATA (optional)", zh = "B站 SESSDATA（可选）" }
+description = { en = "Only improves Bilibili risk-control pass rates. Recent videos and live status work without it.", zh = "仅提高通过 B 站风控的成功率。不填也能查直播、最近投稿和新视频。" }
+
+[settings.live_interval]
+type = "int"
+min = 30
+max = 3600
+default = 60
+applies = "now"
+name = { en = "Live check interval (seconds)", zh = "直播检查间隔（秒）" }
+
+[settings.video_interval]
+type = "int"
+min = 60
+max = 86400
+default = 300
+applies = "now"
+name = { en = "New-video check interval (seconds)", zh = "新视频检查间隔（秒）" }
+
+[features.shorin-live]
+name = { en = "Shorin live and videos", zh = "Shorin 直播和视频" }
+summary = { en = "Live status, recent videos, new-video checks and video summaries for Shorin only", zh = "只看 Shorin：直播状态、最近投稿、新视频检查和视频总结" }
+tools = ["shorin_live_status", "shorin_recent_videos", "shorin_new_videos", "shorin_video_summary"]
+
+[page]
+dir = "page"
+
+[[widget]]
+id = "shorin"
+place = "page"
+title = { en = "Shorin on Bilibili", zh = "Shorin 在 B 站" }
+command = "shorin"

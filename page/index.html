@@ -1,0 +1,235 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Shorin 在 B 站</title>
+<style>
+  :root { color-scheme: light dark; }
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif; background: #f6f7f9; color: #1a1d21; }
+  @media (prefers-color-scheme: dark) { body { background: #17191c; color: #e8eaed; } .card, .bar { background: #22252a; border-color: #33373d; } .muted { color: #9aa0a6; } }
+  .bar { position: sticky; top: 0; display: flex; align-items: center; gap: 12px; padding: 14px 18px; background: #fff; border-bottom: 1px solid #e3e6ea; z-index: 2; }
+  .bar h1 { font-size: 17px; margin: 0; }
+  .bar .spacer { flex: 1; }
+  button { font: inherit; cursor: pointer; border: 1px solid #c9ced6; background: transparent; color: inherit; border-radius: 8px; padding: 6px 14px; }
+  button.primary { background: #fb7299; border-color: #fb7299; color: #fff; }
+  button:disabled { opacity: .55; cursor: wait; }
+  main { max-width: 960px; margin: 0 auto; padding: 18px; display: grid; gap: 16px; }
+  .card { background: #fff; border: 1px solid #e3e6ea; border-radius: 14px; padding: 16px 18px; }
+  .card h2 { font-size: 15px; margin: 0 0 10px; }
+  .live-dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; background: #8a919c; margin-right: 6px; vertical-align: 1px; }
+  .live-dot.on { background: #e03131; }
+  .live-dot.replay { background: #f08c00; }
+  .muted { color: #6b7280; font-size: 13px; }
+  .err { color: #d64545; font-size: 13px; white-space: pre-wrap; }
+  a { color: #fb7299; text-decoration: none; }
+  a:hover { text-decoration: underline; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 14px; }
+  .video { cursor: pointer; border-radius: 10px; overflow: hidden; border: 1px solid transparent; }
+  .video:hover { border-color: #fb7299; }
+  .video img { width: 100%; aspect-ratio: 16/9; object-fit: cover; background: #ddd; display: block; }
+  .video .t { font-size: 14px; line-height: 1.45; margin: 8px 2px 2px; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+  .video .m { font-size: 12px; color: #8a919c; margin: 0 2px 6px; }
+  .badge-new { display: inline-block; background: #fb7299; color: #fff; font-size: 11px; border-radius: 4px; padding: 1px 6px; margin-left: 6px; vertical-align: 2px; }
+  .detail h3 { margin: 0 0 6px; font-size: 17px; }
+  .stats { display: flex; flex-wrap: wrap; gap: 14px; font-size: 13px; margin: 8px 0; }
+  .desc { white-space: pre-wrap; font-size: 14px; line-height: 1.65; }
+  .subs { font-size: 13.5px; line-height: 1.8; max-height: 320px; overflow: auto; }
+  .subs .clock { color: #fb7299; font-variant-numeric: tabular-nums; margin-right: 8px; }
+  .empty { padding: 28px; text-align: center; }
+  .toast { position: fixed; left: 50%; bottom: 22px; transform: translateX(-50%) translateY(8px); background: #22252a; color: #fff; padding: 9px 16px; border-radius: 10px; font-size: 13px; opacity: 0; transition: .25s; pointer-events: none; z-index: 9; }
+  .toast.show { opacity: 1; transform: translateX(-50%); }
+</style>
+</head>
+<body>
+<div id="app" class="empty">加载中…</div>
+<script type="module">
+const app = document.getElementById('app');
+let channel = null;
+let freshBvids = new Set();
+
+class Channel {
+  constructor(port) {
+    this.port = port; this.n = 0; this.waiting = new Map(); this.handlers = {};
+    port.onmessage = (e) => this.receive(e.data);
+  }
+  receive(m) {
+    if (!m || typeof m !== 'object') return;
+    if (m.id == null) {
+      if (typeof m.method === 'string') this.handlers[m.method]?.(m.params ?? {});
+      return;
+    }
+    const w = this.waiting.get(m.id); if (!w) return;
+    this.waiting.delete(m.id);
+    if (!m.error) return w.resolve(m.result);
+    const err = m.error || {};
+    w.reject(Object.assign(new Error(err.message || String(err.code || 'error')), { code: err.code, data: err.data ?? null }));
+  }
+  call(method, params) {
+    return new Promise((resolve, reject) => {
+      const id = ++this.n;
+      this.waiting.set(id, { resolve, reject });
+      this.port.postMessage(params === undefined ? { jsonrpc: '2.0', id, method } : { jsonrpc: '2.0', id, method, params });
+    });
+  }
+  on(method, handler) { this.handlers[method] = handler; }
+}
+const call = (method, params) => channel.call('call', params === undefined ? { method } : { method, params });
+
+function el(tag, cls, text) {
+  const n = document.createElement(tag);
+  if (cls) n.className = cls;
+  if (text != null) n.textContent = text;
+  return n;
+}
+function toast(text) {
+  const t = el('div', 'toast', text);
+  document.body.append(t);
+  requestAnimationFrame(() => t.classList.add('show'));
+  setTimeout(() => { t.classList.remove('show'); setTimeout(() => t.remove(), 250); }, 2200);
+}
+
+let currentBvid = null;
+
+async function loadOverview() {
+  app.textContent = '加载中…';
+  app.className = 'empty';
+  let data;
+  try {
+    data = await call('overview');
+  } catch (e) {
+    app.replaceChildren(el('p', 'err', '加载失败：' + e.message));
+    const btn = el('button', 'primary', '重试');
+    btn.onclick = loadOverview;
+    app.append(btn);
+    return;
+  }
+  freshBvids = new Set((data.new_videos || []).map(v => v.bvid));
+  render(data);
+}
+
+function render(data) {
+  app.className = '';
+  app.replaceChildren();
+  const bar = el('div', 'bar');
+  bar.append(el('h1', null, '林长枫Shorin709 在 B 站'));
+  const enter = el('a', null, '打开他的空间');
+  enter.href = 'https://space.bilibili.com/9202840';
+  enter.target = '_blank'; enter.rel = 'noopener';
+  const spacer = el('span', 'spacer');
+  const refresh = el('button', 'primary', '刷新');
+  refresh.onclick = async () => { refresh.disabled = true; try { await loadOverview(); toast('已刷新'); } finally { refresh.disabled = false; } };
+  bar.append(enter, spacer, refresh);
+  app.append(bar);
+
+  const main = el('main');
+  app.append(main);
+
+  const liveCard = el('section', 'card');
+  liveCard.append(el('h2', null, '直播状态'));
+  if (data.live) {
+    const dot = el('span', 'live-dot' + (data.live.live ? ' on' : data.live.state === 2 ? ' replay' : ''));
+    const line = el('div');
+    line.append(dot, document.createTextNode(data.live.state_text));
+    if (data.live.title) line.append(el('div', null, data.live.title));
+    const a = el('a', null, '打开直播间');
+    a.href = data.live.url; a.target = '_blank'; a.rel = 'noopener';
+    liveCard.append(line, a);
+  } else {
+    liveCard.append(el('div', 'err', '直播状态暂时拿不到：' + (data.live_error || '未知错误')));
+  }
+  main.append(liveCard);
+
+  const detailCard = el('section', 'card detail');
+  detailCard.id = 'detail-card';
+  detailCard.style.display = 'none';
+  main.append(detailCard);
+
+  const listCard = el('section', 'card');
+  listCard.append(el('h2', null, '最近投稿'));
+  main.append(listCard);
+  if (data.videos_error) {
+    listCard.append(el('div', 'err', '最近投稿暂时拿不到：' + data.videos_error));
+  } else if (!data.videos || !data.videos.length) {
+    listCard.append(el('div', 'muted', '暂时没有拿到投稿列表，稍后再刷新试试。'));
+  } else {
+    listCard.append(el('div', 'muted', freshBvids.size ? `有 ${freshBvids.size} 个新视频` : '点任意视频看详情和字幕'));
+    const grid = el('div', 'grid');
+    for (const v of data.videos) {
+      const card = el('div', 'video');
+      const img = el('img');
+      img.src = v.cover || ''; img.alt = ''; img.loading = 'lazy';
+      const t = el('div', 't', v.title);
+      if (freshBvids.has(v.bvid)) t.append(el('span', 'badge-new', '新'));
+      const m = el('div', 'm', `${v.pub_time} · 时长 ${v.duration_text} · 播放 ${v.play || '-'}`);
+      card.append(img, t, m);
+      card.onclick = () => openVideo(v.bvid, detailCard);
+      grid.append(card);
+    }
+    listCard.append(grid);
+  }
+}
+
+async function openVideo(bvid, detailCard) {
+  currentBvid = bvid;
+  detailCard.style.display = '';
+  detailCard.replaceChildren(el('div', 'muted', '正在加载视频详情…'));
+  detailCard.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  let result;
+  try {
+    result = await call('video_detail', { bvid });
+  } catch (e) {
+    detailCard.replaceChildren(el('div', 'err', '视频详情加载失败：' + e.message));
+    return;
+  }
+  if (currentBvid !== bvid) return;
+  const d = result.detail;
+  detailCard.replaceChildren();
+  detailCard.append(el('h3', null, d.title));
+  const stats = el('div', 'stats');
+  const items = [
+    ['BV 号', d.bvid], ['分区', d.tname || '未知'], ['时长', d.duration != null ? d.duration + ' 秒' : '-'],
+    ['播放', d.stat.view ?? '-'], ['点赞', d.stat.like ?? '-'], ['评论', d.stat.reply ?? '-'],
+    ['弹幕', result.danmaku?.total ?? '-'],
+  ];
+  for (const [k, v] of items) {
+    const s = el('span');
+    s.append(el('span', 'muted', k + ' '), document.createTextNode(String(v)));
+    stats.append(s);
+  }
+  const a = el('a', null, '在 B 站打开');
+  a.href = d.url; a.target = '_blank'; a.rel = 'noopener';
+  stats.append(a);
+  detailCard.append(stats);
+  if (d.desc) detailCard.append(el('div', 'desc', d.desc));
+  if (result.subtitles && result.subtitles.length) {
+    detailCard.append(el('h2', null, '字幕' + (result.subtitle_lang ? `（${result.subtitle_lang}）` : '')));
+    const subs = el('div', 'subs');
+    for (const line of result.subtitles) {
+      const row = el('div');
+      row.append(el('span', 'clock', line.clock), document.createTextNode(line.text));
+      subs.append(row);
+    }
+    detailCard.append(subs);
+  } else {
+    detailCard.append(el('div', 'muted', '这个视频没有可用字幕。'));
+  }
+  if (result.danmaku?.top_keywords?.length) {
+    detailCard.append(el('h2', null, '弹幕高频词'));
+    detailCard.append(el('div', null, result.danmaku.top_keywords.map(k => `${k.text}（${k.count}）`).join('、')));
+  }
+}
+
+window.addEventListener('message', (event) => {
+  if (channel || event.source !== window.parent || event.data?.miyu !== 'port' || !event.ports?.[0]) return;
+  channel = new Channel(event.ports[0]);
+  channel.on('theme.changed', () => {});
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') loadOverview().catch(() => {});
+  });
+  loadOverview().catch(() => {});
+});
+</script>
+</body>
+</html>
